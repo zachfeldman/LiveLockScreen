@@ -95,11 +95,11 @@ class LLSAboutPage extends Adw.PreferencesPage {
                     "/issues",
             },
             {
-                title: "Donate",
-                subtitle: "Support the developer",
+                title: "Donate to Live Lock Screen",
+                subtitle: "Support nick-redwill, author of the upstream project this is forked from",
                 icon: "emblem-favorite-symbolic",
                 // hardcoded for reliability
-                url: "https://buymeacoffee.com/nick_redwill", 
+                url: "https://buymeacoffee.com/nick_redwill",
             },
         ];
 

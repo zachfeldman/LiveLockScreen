@@ -1,9 +1,9 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { logError } from '../utils/logging.js';
+import { error } from '../utils/logging.js';
 
-export class GstPlayerProcess {
+export class PlayerProcess {
     constructor({ 
         playerPath, videoPath, scalingMode, loop, volume, 
         useVideorate = false, framerate, colorAccurate = true
@@ -20,16 +20,12 @@ export class GstPlayerProcess {
         this._proc = null;
         this._pid = null;
         this._stdin = null;
-        this._window = null;
+        this._windows = [];
         this._mapId = null;
         this._timeoutId = null;
-
-        this.shouldResize = false;
-        this.w = 0;
-        this.h = 0;
     }
 
-    async run() {
+    run() {
         this._proc = new Gio.Subprocess({
             argv: [
                 'gjs', '-m',
@@ -53,52 +49,32 @@ export class GstPlayerProcess {
         });
     }
 
-    async waitForWindow(timeoutMs) {
-        return new Promise((resolve, reject) => {
-            this._mapId = global.window_manager.connectObject(
-                'map',
-                (_wm, windowActor) => {
-                    const win = windowActor.get_meta_window();
+    waitForWindows(count, timeoutMs, callback, errback) {
+        const collected = [];
 
-                    if (win.get_pid() !== this._pid)
-                        return;
+        this._mapId = global.window_manager.connectObject('map', (_wm, windowActor) => {
+            const win = windowActor.get_meta_window();
+            if (win.get_pid() !== this._pid) return;
 
-                    this._window = win;
-                    resolve(win);
+            collected.push(win);
 
-                    //NOTE: 
-                    // We delegate setting window to video size 
-                    // to external player. So the window is guaranteed to be
-                    // the target size
-                    this.w = win.get_frame_rect().width;
-                    this.h = win.get_frame_rect().height;
-
-                    global.window_manager.disconnectObject(this);
-                    this._cleanWinTimeout();
-                },
-                this
-            );
-
-            this._cleanWinTimeout();
-            this._timeoutId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT,
-                timeoutMs,
-                () => {
-                    global.window_manager.disconnectObject(this);
+            if (collected.length === count) {
+                global.window_manager.disconnectObject(this);
+                if (this._timeoutId !== null) {
+                    GLib.source_remove(this._timeoutId);
                     this._timeoutId = null;
-
-                    reject(new Error('GstPlayerProcess: timed out waiting for window'));
-                    return GLib.SOURCE_REMOVE;
                 }
-            );
-        });
-    }
 
-    _cleanWinTimeout() {
-        if (this._timeoutId !== null) {
-            GLib.source_remove(this._timeoutId);
+                callback(collected);
+            }
+        }, this);
+
+        this._timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+            global.window_manager.disconnectObject(this);
             this._timeoutId = null;
-        }
+            errback?.(`timed out waiting for windows (got ${collected.length}/${count})`);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     play() {
@@ -114,7 +90,7 @@ export class GstPlayerProcess {
         try {
             this._stdin.put_string(`${command}\n`, null);
         } catch (e) {
-            logError(`failed to send command "${command}":`, e);
+            error(`failed to send command "${command}":`, e);
         }
     }
 
@@ -122,7 +98,11 @@ export class GstPlayerProcess {
     get windows() { return this._windows; }
 
     destroy() {
-        this._cleanWinTimeout();
+        if (this._timeoutId !== null) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = null;
+        }
+
         global.window_manager.disconnectObject(this);
 
         if (this._stdin) {
@@ -136,9 +116,6 @@ export class GstPlayerProcess {
             this._pid = null;
         }
 
-        if (this._window) {
-           this._window.kill();
-           this._window = null;
-        }
+        this._windows = [];
     }
 }

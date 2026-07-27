@@ -1,11 +1,7 @@
-export function logInfo(text) {
-    console.log("LiveLockScreen: " + text);
+export function warn(text) {
+    console.warn("gnome-prism-screensaver: " + text);
 }
 
-export function logWarn(text) {
-    console.warn("LiveLockScreen: " + text);
-}
-
-export function logError(text) {
-    console.error("LiveLockScreen: " + text);
+export function error(text) {
+    console.error("gnome-prism-screensaver: " + text);
 }

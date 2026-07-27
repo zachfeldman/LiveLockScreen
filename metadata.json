@@ -1,10 +1,11 @@
 {
-  "description": "A GNOME Shell extension that lets you set any video as your lock screen background.",
-  "name": "Live Lock Screen",
+  "description": "GNOME Prism screensaver: play a user-selected looping video on GNOME's real lock screen. Forked from Live Lock Screen (https://github.com/nick-redwill/LiveLockScreen).",
+  "name": "GNOME Prism Screensaver",
   "session-modes": [
+    "user",
     "unlock-dialog"
   ],
-  "settings-schema": "org.gnome.shell.extensions.live-lockscreen",
+  "settings-schema": "org.gnome.shell.extensions.gnome-prism-screensaver",
   "shell-version": [
     "46",
     "47",
@@ -12,10 +13,7 @@
     "49",
     "50"
   ],
-  "donations": {
-    "buymeacoffee": "nick_redwill"
-  },
-  "url": "https://github.com/nick-redwill/LiveLockScreen",
-  "uuid": "live-lockscreen@nick-redwill",
-  "version-name": "4.0.0"
+  "url": "https://github.com/zachfeldman/gnome-prism",
+  "uuid": "gnome-prism-screensaver@zachfeldman",
+  "version-name": "1.0.0"
 }

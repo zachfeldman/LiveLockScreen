@@ -1,5 +1,5 @@
 <schemalist>
-    <schema id="org.gnome.shell.extensions.live-lockscreen" path="/org/gnome/shell/extensions/live-lockscreen/">
+    <schema id="org.gnome.shell.extensions.gnome-prism-screensaver" path="/org/gnome/shell/extensions/gnome-prism-screensaver/">
         <key name="general-disable-on-battery" type="b">
             <default>false</default>
             <summary>Whether to disable the extension when on battery</summary>
@@ -76,11 +76,6 @@
             <summary>Background video blur change animation duration</summary>
         </key>
 
-        <key name="debug-force-gst" type="b">
-            <default>false</default>
-            <summary>Whether to force usage of gtk instead of mpv (not recommended)</summary>
-        </key>
-        
         <key name="debug-use-color-accurate" type="b">
             <default>true</default>
             <summary>Whether to use color accurate pipeline with conversion</summary>
@@ -92,6 +87,28 @@
         <key name="debug-force-gif-support" type="b">
             <default>false</default>
             <summary>Whether to force GIF support on older gnome versions (not recommended)</summary>
+        </key>
+
+        <key name="hide-interface-until-interaction" type="b">
+            <default>true</default>
+            <summary>Clean screensaver mode</summary>
+            <description>Hide the lock-screen clock/date/notifications until the user interacts, revealing GNOME's normal unlock prompt on interaction</description>
+        </key>
+        <key name="show-start-action" type="b">
+            <default>true</default>
+            <summary>Show a "Start Screensaver" Quick Settings action</summary>
+        </key>
+        <key name="keybinding-enabled" type="b">
+            <default>true</default>
+            <summary>Whether the keyboard shortcut to start the screensaver is active</summary>
+        </key>
+        <key name="keybinding" type="as">
+            <default>['&lt;Super&gt;&lt;Shift&gt;l']</default>
+            <summary>Keyboard shortcut to immediately start the screensaver</summary>
+        </key>
+        <key name="keep-screen-awake" type="b">
+            <default>true</default>
+            <summary>Keep the display awake while the screensaver is visible</summary>
         </key>
     </schema>
 </schemalist>

@@ -1,48 +1,87 @@
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as LoginManager from 'resource:///org/gnome/shell/misc/loginManager.js';
+import { QuickToggle, SystemIndicator } from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
+import { Extension, InjectionManager } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import St from 'gi://St';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 
-import { Keys, ScalingMode } from './enums.js';
-import { MpvPlayerProcess } from './core/mpv_player_process.js';
-import { GstPlayerProcess } from './core/gst_player_process.js';
+import { Keys } from './enums.js';
+import { PlayerProcess } from './core/player_process.js';
 
 import { isOnBattery } from './utils/battery.js';
-import { SHELL_VERSION } from './utils/shell_version.js';
-import { logInfo, logWarn, logError } from './utils/logging.js';
-import { sleep, destroySleeps } from './utils/base.js';
-
-import { isGtk4PaintableSinkAvailable, isMpvAvailable } from './utils/check_dependencies.js';
+import { isGtk4PaintableSinkAvailable } from './utils/check_dependencies.js';
 import { sendErrorNotification } from './utils/notifications.js';
+import { SHELL_VERSION } from './utils/shell_version.js';
+import { warn, error } from './utils/logging.js';
 
 const MAX_DIALOG_INJECT_ATTEMPTS = 100;
 const DIALOG_INJECT_INTERVAL = 100;
 const WINDOW_TIMEOUT = 10000;
 
-export default class LockscreenExtension extends Extension {
+// GNOME Session Manager idle-inhibit flag (see org.gnome.SessionManager D-Bus docs).
+const INHIBIT_IDLE_FLAG = 8;
+
+// Momentary Quick Settings action: clicking it requests a real GNOME lock via
+// Main.screenShield.lock(), it does not track an ongoing on/off state.
+const ScreensaverToggle = GObject.registerClass(
+class GnomePrismScreensaverToggle extends QuickToggle {
+    _init(extensionObj) {
+        super._init({
+            title: 'Screensaver',
+            iconName: 'video-display-symbolic',
+        });
+
+        this.connect('clicked', () => {
+            extensionObj.activateScreensaver();
+            this.checked = false;
+        });
+    }
+});
+
+const ScreensaverIndicator = GObject.registerClass(
+class GnomePrismScreensaverIndicator extends SystemIndicator {
+    _init(extensionObj) {
+        super._init();
+        this.quickSettingsItems.push(new ScreensaverToggle(extensionObj));
+        Main.panel.statusArea.quickSettings.addExternalIndicator(this);
+    }
+
+    destroy() {
+        this.quickSettingsItems.forEach(item => item.destroy());
+        this.quickSettingsItems = [];
+        super.destroy();
+    }
+});
+
+export default class GnomePrismScreensaverExtension extends Extension {
     enable() {
         this._resetLockState();
         this._settings = this.getSettings();
 
-        //NOTE: Global error handler w/ cleanup
-        this._setupLock().catch(err => {
-            logError(err);
-            this.disable();
-        });
+        if (Main.sessionMode.currentMode === 'unlock-dialog')
+            this._enableLockMode();
+        else
+            this._enableUserMode();
+    }
+
+    disable() {
+        this._disableLockMode();
+        this._disableUserMode();
+        this._settings = null;
     }
 
     _resetLockState() {
         this._backgroundCreated = false;
-        this._wrapperActors = [];
-        this._windowActor = null;
-        this._window = null;
-        
+        this._wrapperActors = {}; // connector -> actor
+        this._windowActors = {};  // connector -> actor
+
         this._promptShown = false;
         this._injectionManager = null;
         this._player = null;
@@ -51,71 +90,140 @@ export default class LockscreenExtension extends Extension {
         this._injectRetryId = 0;
         this._injectAttempts = 0;
         this._blurEffectTimeoutId = 0;
+
+        this._hideUntilInteraction = false;
+        this._keepAwake = false;
+        this._inhibitCookie = null;
+
+        this._quickSettingsIndicator = null;
+        this._keybindingAdded = false;
+        this._keybindingSettingsIds = null;
     }
 
-    async _setupLock() {
+    // ---------------------------------------------------------------------
+    // Normal user-session mode: Quick Settings action + keyboard shortcut.
+    // Neither of these touches the lock screen itself; they only ever ask
+    // GNOME to perform its own real, secure lock via Main.screenShield.lock().
+    // ---------------------------------------------------------------------
+
+    _enableUserMode() {
+        this._updateQuickSettingsIndicator();
+        this._updateKeybinding();
+
+        this._keybindingSettingsIds = [
+            this._settings.connect(`changed::${Keys.SHOW_START_ACTION}`, () => this._updateQuickSettingsIndicator()),
+            this._settings.connect(`changed::${Keys.KEYBINDING_ENABLED}`, () => this._updateKeybinding()),
+            this._settings.connect(`changed::${Keys.KEYBINDING}`, () => this._updateKeybinding()),
+        ];
+    }
+
+    _disableUserMode() {
+        this._quickSettingsIndicator?.destroy();
+        this._quickSettingsIndicator = null;
+
+        this._removeKeybinding();
+
+        if (this._keybindingSettingsIds) {
+            this._keybindingSettingsIds.forEach(id => this._settings?.disconnect(id));
+            this._keybindingSettingsIds = null;
+        }
+    }
+
+    _updateQuickSettingsIndicator() {
+        this._quickSettingsIndicator?.destroy();
+        this._quickSettingsIndicator = null;
+
+        if (this._settings.get_boolean(Keys.SHOW_START_ACTION))
+            this._quickSettingsIndicator = new ScreensaverIndicator(this);
+    }
+
+    _updateKeybinding() {
+        this._removeKeybinding();
+
+        if (!this._settings.get_boolean(Keys.KEYBINDING_ENABLED))
+            return;
+
+        try {
+            // Shell.ActionMode.NORMAL means this shortcut is only live in the
+            // normal user session; it is inert while the screen is locked, so
+            // it can never capture input during unlock-dialog mode.
+            Main.wm.addKeybinding(
+                Keys.KEYBINDING,
+                this._settings,
+                Meta.KeyBindingFlags.NONE,
+                Shell.ActionMode.NORMAL,
+                () => this.activateScreensaver()
+            );
+            this._keybindingAdded = true;
+        } catch (e) {
+            warn(`Failed to register keybinding: ${e}`);
+        }
+    }
+
+    _removeKeybinding() {
+        if (!this._keybindingAdded)
+            return;
+
+        try {
+            Main.wm.removeKeybinding(Keys.KEYBINDING);
+        } catch (e) {
+            warn(`Failed to remove keybinding: ${e}`);
+        }
+        this._keybindingAdded = false;
+    }
+
+    // Requests GNOME's own real, secure lock. This never creates a fake lock
+    // screen or bypasses authentication — it is the same call GNOME itself
+    // uses for Super+L. Once locked, this extension's unlock-dialog mode
+    // (_enableLockMode) takes over to show the video.
+    activateScreensaver() {
+        Main.screenShield.lock(true);
+    }
+
+    // ---------------------------------------------------------------------
+    // unlock-dialog (locked) mode: video-on-lock-screen behavior, forked
+    // from Live Lock Screen. See NOTICE.md for what changed vs upstream.
+    // ---------------------------------------------------------------------
+
+    _enableLockMode() {
+        if (!isGtk4PaintableSinkAvailable()) {
+            sendErrorNotification(
+                'gtk4paintablesink is not available.' +
+                'See README.md for installation instructions.'
+            );
+            return;
+        }
+
+        this._setupForLock();
+    }
+
+    _setupForLock() {
+        const disableOnBatter = this._settings.get_boolean(Keys.DISABLE_ON_BATTERY);
+        if (disableOnBatter && isOnBattery()) {
+            warn('Skipping on battery');
+            return;
+        }
+
         const videoPath = this._settings.get_string(Keys.VIDEO_PATH);
         if (!videoPath) {
-            logWarn('Video not set, falling back');
+            warn('Video not set, falling back');
             return;
         }
-        
-        const disableOnBatter = this._settings.get_boolean(Keys.DISABLE_ON_BATTERY);
-        if (disableOnBatter && await isOnBattery()) {
-            logWarn('Skipping on battery');
-            return;
-        }
+
+        this._fadeInDuration  = this._settings.get_int(Keys.FADE_IN_DURATION);
+        this._scalingMode = this._settings.get_int(Keys.SCALING_MODE);
+        this._blurRadius = this._settings.get_int(Keys.BLUR_RADIUS);
+        this._blurBrightness = this._settings.get_double(Keys.BLUR_BRIGHTNESS);
+        this._forceFullscreen = this._settings.get_boolean(Keys.DEBUG_FORCE_FULLSCREEN);
+
+        this._hideUntilInteraction = this._settings.get_boolean(Keys.HIDE_UNTIL_INTERACTION);
+        this._keepAwake = this._settings.get_boolean(Keys.KEEP_AWAKE);
 
         const volume = this._settings.get_int(Keys.AUDIO_VOLUME) / 100;
         const loop = this._settings.get_boolean(Keys.LOOPED);
         const useVideorate = this._settings.get_boolean(Keys.USE_VIDEORATE);
         const framerate = this._settings.get_int(Keys.FRAMERATE);
         const colorAccurate = this._settings.get_boolean(Keys.DEBUG_USE_COLOR_ACCURATE);
-
-        const forceGst = this._settings.get_boolean(Keys.DEBUG_FORCE_GST);
-
-        let cls = null;
-        if (!forceGst && isMpvAvailable()) {
-            logInfo('Using MPV as playback backend');
-            cls = MpvPlayerProcess;
-        }
-        else if (isGtk4PaintableSinkAvailable()) {
-            logInfo('Using GStreamer as playback backend');
-            cls = GstPlayerProcess;
-        }
-        
-        if (!cls)
-        {
-            sendErrorNotification(
-                `No suitable backends available for playback! ` +
-                `Install MPV (recommended) or GStreamer. ` +
-                `More info in README.md.`
-            )
-            logError('No suitable backends available for playback');
-            return;
-        }
-
-        this._player = new cls({
-            playerPath: this.path + '/external/run.js',
-            videoPath,
-            scalingMode: this._scalingMode,
-            loop,
-            volume,
-            useVideorate,
-            framerate,
-            colorAccurate: colorAccurate
-        });
-
-        await this._player.run();
-        await this._onPlayerInit();
-    }
-
-    async _onPlayerInit() {
-        this._fadeInDuration  = this._settings.get_int(Keys.FADE_IN_DURATION);
-        this._scalingMode = this._settings.get_int(Keys.SCALING_MODE);
-        this._blurRadius = this._settings.get_int(Keys.BLUR_RADIUS);
-        this._blurBrightness = this._settings.get_double(Keys.BLUR_BRIGHTNESS);
-        this._forceFullscreen = this._settings.get_boolean(Keys.DEBUG_FORCE_FULLSCREEN);
 
         this._promptSettings = {
             [Keys.PROMPT_PAUSE]:              this._settings.get_boolean(Keys.PROMPT_PAUSE),
@@ -135,6 +243,25 @@ export default class LockscreenExtension extends Extension {
             brightness: this._blurBrightness,
         };
 
+        this._player = new PlayerProcess({
+            playerPath: this.path + '/external/run.js',
+            videoPath,
+            scalingMode: this._scalingMode,
+            loop,
+            volume,
+            useVideorate,
+            framerate,
+            colorAccurate: colorAccurate
+        });
+
+        try {
+            this._player.run();
+        } catch (e) {
+            error('Failed to run video player! Falling back...', e);
+            this._player = null;
+            return;
+        }
+
         // Temporarily hide all animations for windows
         this._injectionManager = new InjectionManager();
         this._injectionManager.overrideMethod(
@@ -147,81 +274,60 @@ export default class LockscreenExtension extends Extension {
             }
         );
 
-        const win = await this._player.waitForWindow(WINDOW_TIMEOUT); 
-
-        this._window = win
-        this._windowActor = win.get_compositor_private();
-        
-        //NOTE: On gnome 48 and lower this functions accepts 1 argument
-        if (SHELL_VERSION > 48)
-            this._window.unmaximize()                
-        else
-            this._window.unmaximize(true)
-
-        const parent = this._windowActor.get_parent();
-        if (parent) parent.remove_child(this._windowActor);
-
-        global.stage.add_child(this._windowActor);
-        global.stage.set_child_below_sibling(this._windowActor, null);
-        this._windowActor.opacity = 0;
-
-        await this._injectIntoDialog();
-    }
-
-    async _waitForFullLoad() {
-        while (!Main.screenShield._dialog || this._player.w === 0) {
-            if (this._injectAttempts >= MAX_DIALOG_INJECT_ATTEMPTS) {
-                throw new Error(
-                    `_dialog never appeared after ${MAX_DIALOG_INJECT_ATTEMPTS} attempts`
-                );
+        const monitorCount = Main.layoutManager.monitors.length;
+        this._player.waitForWindows(monitorCount, WINDOW_TIMEOUT, (data) => {
+            for (const win of data) {
+                //NOTE: Relying on connector name for better reliability (indices are not static)
+                const title = win.get_title() || '';
+                const match = title.match(/^LLS-Player-(.+)$/);
+                const connector = match ? match[1] : null;
+                this._windowActors[connector] = win.get_compositor_private();
             }
 
+            this._injectIntoDialog();
+        }, (err) => {
+            error(`Unable to intercept all windows: ${err}`);
+        })
+    }
+
+    _injectIntoDialog() {
+        const dialog = Main.screenShield._dialog;
+        const gtype = dialog._swipeTracker.constructor.$gtype;
+
+        if (!dialog) {
+            if (this._injectAttempts >= MAX_DIALOG_INJECT_ATTEMPTS) {
+                error(`_dialog never appeared after ${MAX_DIALOG_INJECT_ATTEMPTS} attempts, giving up`);
+                this._injectAttempts = 0;
+                return;
+            }
             this._injectAttempts++;
-            await sleep(DIALOG_INJECT_INTERVAL);
+            this._injectRetryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DIALOG_INJECT_INTERVAL, () => {
+                this._injectRetryId = 0;
+                this._injectIntoDialog();
+                return GLib.SOURCE_REMOVE;
+            });
+            return;
         }
 
         this._injectAttempts = 0;
+        this._injectCreateBackground();
 
-        return Main.screenShield._dialog;
-    }
-
-    async _injectIntoDialog() {
-        let dialog = await this._waitForFullLoad();
-
-
-        this._injectionManager.overrideMethod(
-            dialog, '_createBackground',
-            (original) => {
-                const self = this;
-                return function(monitorIndex) {
-                    original.call(this, monitorIndex);                    
-                    self._handleMonitor(monitorIndex);
-                };
-            }
-        );
         this._injectionManager.overrideMethod(
             dialog, '_showPrompt',
             (original) => {
                 const self = this;
                 return function(...args) {
+                    // Reveal any clean-mode-hidden clock/notification chrome
+                    // before GNOME's own clock->prompt transition runs, so
+                    // the normal unlock animation looks correct.
+                    self._restoreCleanMode(this);
                     original.call(this, ...args);
                     self._onPromptShow();
                 };
             }
         );
-        this._injectionManager.overrideMethod(
-            dialog, '_showClock',
-            (original) => {
-                const self = this;
-                return function(...args) {
-                    original.call(this, ...args);
-                    self._onPromptHide();
-                };
-            }
-        );
-        
+
         // Removing the existing signal to use our custom one
-        const gtype = dialog._swipeTracker.constructor.$gtype;
         const swipeSignalId = GObject.signal_lookup('end', gtype);
         dialog._swipeTracker.disconnect(swipeSignalId);
 
@@ -233,25 +339,146 @@ export default class LockscreenExtension extends Extension {
                 this._onPromptShow();
         }, this);
 
+        this._injectionManager.overrideMethod(
+            dialog, '_showClock',
+            (original) => {
+                const self = this;
+                return function(...args) {
+                    original.call(this, ...args);
+                    self._onPromptHide();
+                    // Hide clock/date/notifications again once we're back on
+                    // the clock page, so the screensaver stays clean.
+                    self._applyCleanMode(this);
+                };
+            }
+        );
+
         //NOTE: Replacing TapAction with a fresh one if exists (for gnome 48 and older)
-        if (SHELL_VERSION < 49) {
-            const actions = dialog.get_actions();
-            const tapAction = actions.find(a => {
-                //HACK: Maybe not the most beautiful solution, but works
-                return a.constructor.name.includes('TapAction')
-            });
-            if (tapAction) {
-                dialog.remove_action(tapAction);
-                
-                let newAction = new Clutter.TapAction();
-                newAction.connectObject('tap', dialog._showPrompt.bind(dialog), this);
-                dialog.add_action(newAction);
-            } 
+        this._tapAction = (SHELL_VERSION < 49) ? new Clutter.TapAction() : null;
+        if (this._tapAction) {
+            this._tapAction.connectObject(
+                'tap', dialog._showPrompt.bind(dialog), this
+            );
         }
 
         dialog._updateBackgrounds();
+
+        // Apply the clean state immediately for the initial locked view,
+        // in case _showClock isn't invoked again right after this injection.
+        this._applyCleanMode(dialog);
     }
-    
+
+    _injectCreateBackground() {
+        this._injectionManager.overrideMethod(
+            Main.screenShield._dialog, '_createBackground',
+            (original) => {
+                const self = this;
+                return function(monitorIndex) {
+                    original.call(this, monitorIndex);
+                    self._handleMonitor(monitorIndex);
+                };
+            }
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Clean screensaver mode: hide (never destroy) GNOME's own clock/date/
+    // notifications chrome while the video is showing, and restore it as
+    // soon as the user interacts. dialog._clock / dialog._notificationsBox
+    // are private GNOME Shell APIs that can move between versions, so every
+    // access here is guarded — if they're missing, clean mode is silently
+    // skipped and the normal (non-clean) Live Lock Screen behavior is used
+    // instead, rather than risking a broken lock screen.
+    // ---------------------------------------------------------------------
+
+    _getCleanModeActors(dialog) {
+        return [dialog?._clock, dialog?._notificationsBox].filter(Boolean);
+    }
+
+    _applyCleanMode(dialog) {
+        if (!this._hideUntilInteraction)
+            return;
+
+        try {
+            for (const actor of this._getCleanModeActors(dialog))
+                actor.visible = false;
+        } catch (e) {
+            warn(`Clean screensaver mode unsupported on this GNOME Shell version, falling back: ${e}`);
+            this._hideUntilInteraction = false;
+        }
+    }
+
+    _restoreCleanMode(dialog) {
+        if (!this._hideUntilInteraction)
+            return;
+
+        try {
+            for (const actor of this._getCleanModeActors(dialog))
+                actor.visible = true;
+        } catch (e) {
+            warn(`Failed to restore lock-screen interface: ${e}`);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Keep display awake while the screensaver video is visible, via the
+    // standard GNOME Session Manager idle inhibitor (no root, no daemons).
+    // ---------------------------------------------------------------------
+
+    _requestKeepAwake() {
+        if (!this._keepAwake || this._inhibitCookie !== null)
+            return;
+
+        try {
+            const proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.NONE,
+                null,
+                'org.gnome.SessionManager',
+                '/org/gnome/SessionManager',
+                'org.gnome.SessionManager',
+                null
+            );
+            const result = proxy.call_sync(
+                'Inhibit',
+                new GLib.Variant('(susu)', [
+                    'gnome-prism-screensaver', 0, 'Screensaver video is visible', INHIBIT_IDLE_FLAG,
+                ]),
+                Gio.DBusCallFlags.NONE, -1, null
+            );
+            this._inhibitCookie = result.deep_unpack()[0];
+        } catch (e) {
+            warn(`Failed to inhibit idle for keep-awake: ${e}`);
+            this._inhibitCookie = null;
+        }
+    }
+
+    _releaseKeepAwake() {
+        if (this._inhibitCookie === null)
+            return;
+
+        try {
+            const proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.NONE,
+                null,
+                'org.gnome.SessionManager',
+                '/org/gnome/SessionManager',
+                'org.gnome.SessionManager',
+                null
+            );
+            proxy.call_sync(
+                'Uninhibit',
+                new GLib.Variant('(u)', [this._inhibitCookie]),
+                Gio.DBusCallFlags.NONE, -1, null
+            );
+        } catch (e) {
+            warn(`Failed to release keep-awake inhibitor: ${e}`);
+        } finally {
+            this._inhibitCookie = null;
+        }
+    }
+
     _onPromptShow() {
         if (this._promptShown) return;
         this._promptShown = true;
@@ -262,7 +489,7 @@ export default class LockscreenExtension extends Extension {
 
             // Adding a slight timeout helps get rid of video stutters
             this._blurEffectTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 10, () => {
-                this._wrapperActors.forEach(actor => {
+                Object.values(this._wrapperActors).forEach(actor => {
                     actor.ease_property('@effects.lockscreen-extension-blur.radius', radius, {
                         duration: this._promptSettings[Keys.PROMPT_BLUR_ANIM_DURATION],
                         mode: Clutter.AnimationMode.EASE_OUT_QUAD,
@@ -278,7 +505,7 @@ export default class LockscreenExtension extends Extension {
         }
 
         if (this._promptSettings[Keys.PROMPT_GRAYSCALE]) {
-            this._wrapperActors.forEach(actor => {
+            Object.values(this._wrapperActors).forEach(actor => {
                 actor.ease_property('@effects.lockscreen-extension-desaturate.factor', 1.0, {
                     duration: this._promptSettings[Keys.PROMPT_BLUR_ANIM_DURATION],
                     mode: Clutter.AnimationMode.EASE_OUT_QUAD,
@@ -288,7 +515,7 @@ export default class LockscreenExtension extends Extension {
 
         if (this._promptSettings[Keys.PROMPT_PAUSE])
             this._player?.pause();
-            
+
     }
 
     _onPromptHide() {
@@ -299,7 +526,7 @@ export default class LockscreenExtension extends Extension {
             const radius = this._blurRadius;
             const brightness = radius ? this._blurBrightness : 1;
 
-            this._wrapperActors.forEach(actor => {
+            Object.values(this._wrapperActors).forEach(actor => {
                 actor.ease_property('@effects.lockscreen-extension-blur.radius', radius, {
                     duration: this._promptSettings[Keys.PROMPT_BLUR_ANIM_DURATION],
                     mode: Clutter.AnimationMode.EASE_OUT_QUAD,
@@ -312,7 +539,7 @@ export default class LockscreenExtension extends Extension {
         }
 
         if (this._promptSettings[Keys.PROMPT_GRAYSCALE]) {
-            this._wrapperActors.forEach(actor => {
+            Object.values(this._wrapperActors).forEach(actor => {
                 actor.ease_property('@effects.lockscreen-extension-desaturate.factor', 0.0, {
                     duration: this._promptSettings[Keys.PROMPT_BLUR_ANIM_DURATION],
                     mode: Clutter.AnimationMode.EASE_OUT_QUAD,
@@ -325,113 +552,111 @@ export default class LockscreenExtension extends Extension {
     }
 
     _handleMonitor(monitorIndex) {
-        if (this._player.shouldResize)
-            this._window.move_resize_frame(
-                true, 0, 0, this._player.w, this._player.h
-            );
+        let targetConnector = null;
+        const monitorManager = global.backend.get_monitor_manager();
+
+        for (let connector of Object.keys(this._windowActors)) {
+            const idx = monitorManager.get_monitor_for_connector(connector);
+            if (idx == monitorIndex) {
+                targetConnector = connector;
+                break;
+            }
+        }
+
+        if (!targetConnector) {
+            warn(`Actor not found for monitor ${monitorIndex}! Skipping...`);
+            return;
+        }
+
+        if (targetConnector in this._wrapperActors) {
+            warn(`Wrapper already exists for monitor ${targetConnector}, skipping`);
+            return;
+        }
 
         const isLastMonitor = monitorIndex === Main.layoutManager.monitors.length - 1;
         const monitor = Main.layoutManager.monitors[monitorIndex];
+        const windowActor = this._windowActors[targetConnector];
 
-        const wrapper = new Clutter.Actor();
+        if (windowActor) {
+            const parent = windowActor.get_parent();
+            if (parent) parent.remove_child(windowActor);
 
-        if (monitorIndex == 0) {
-            this._wrapperActors = [];
+            const wrapper = new Clutter.Actor();
+
+            Main.screenShield._dialog._backgroundGroup.add_child(wrapper);
+            Main.screenShield._dialog._backgroundGroup.set_child_above_sibling(wrapper, null);
+
+            wrapper.add_effect(new Shell.BlurEffect(this._blurEffect));
+
+            // Adding color desaturation effect if needed
+            if (this._promptSettings[Keys.PROMPT_GRAYSCALE]) {
+                wrapper.add_effect_with_name(
+                    'lockscreen-extension-desaturate',
+                    new Clutter.DesaturateEffect({ factor: 0.0 })
+                );
+            }
+
+            if (!this._backgroundCreated)
+                wrapper.opacity = 0;
+
+            wrapper.add_child(windowActor);
+            wrapper.set_child_above_sibling(windowActor, null);
+            wrapper.connectObject('destroy', () => {
+                const p = windowActor.get_parent();
+                if (p) p.remove_child(windowActor);
+                global.window_group.add_child(windowActor);
+                delete this._wrapperActors[targetConnector];
+            });
+
+            if (this._forceFullscreen) {
+                wrapper.set_position(0, 0);
+
+                const win = windowActor.get_meta_window();
+                win.move_to_monitor(monitorIndex);
+                win.make_fullscreen();
+
+            } else {
+                wrapper.set_position(monitor.x, monitor.y);
+                wrapper.set_size(monitor.width, monitor.height);
+                wrapper.set_clip_to_allocation(true);
+
+                // NOTE:
+                // This might look like an overkill,
+                // but you really need to aggressively position actors on any
+                // size/position change
+                const fixPositionAndScale = () => {
+                    windowActor.set_translation(
+                        -windowActor.x, -windowActor.y, 0
+                    );
+                    windowActor.set_pivot_point(0, 0);
+                    windowActor.set_scale(1, 1);
+                };
+                windowActor.connectObject('notify::x', fixPositionAndScale, this);
+                windowActor.connectObject('notify::y', fixPositionAndScale, this);
+                windowActor.connectObject('notify::width', fixPositionAndScale, this);
+                windowActor.connectObject('notify::height', fixPositionAndScale, this);
+
+                fixPositionAndScale();
+            }
+
+            this._wrapperActors[targetConnector] = wrapper;
+
+        } else {
+            warn(`No window actor for monitor ${targetConnector}, skipping`);
         }
-
-        Main.screenShield._dialog._backgroundGroup.add_child(wrapper);
-        Main.screenShield._dialog._backgroundGroup.set_child_above_sibling(wrapper, null);
-
-        const cloneActor = new Clutter.Clone({
-            source: this._windowActor
-        });
-
-        wrapper.add_effect(new Shell.BlurEffect(this._blurEffect));
-
-        // Adding color desaturation effect if needed
-        if (this._promptSettings[Keys.PROMPT_GRAYSCALE]) {
-            wrapper.add_effect_with_name(
-                'lockscreen-extension-desaturate',
-                new Clutter.DesaturateEffect({ factor: 0.0 })
-            );
-        }
-
-        if (!this._backgroundCreated)
-            wrapper.opacity = 0;
-
-        wrapper.add_child(cloneActor);
-        wrapper.set_child_above_sibling(cloneActor, null);
-        this._wrapperActors.push(wrapper);
-
-        wrapper.set_position(monitor.x, monitor.y);
-        wrapper.set_size(monitor.width, monitor.height);
-        wrapper.set_clip_to_allocation(true);
-        
-        this._applyScaling(cloneActor, monitor.width, monitor.height);
 
         if (!this._backgroundCreated && isLastMonitor) {
             this._initLoginManager();
             this._startAnimation();
             this._player.play();
+            this._requestKeepAwake();
 
             this._backgroundCreated = true;
         }
     }
 
-    _applyScaling(cloneActor, targetW, targetH) {
-        const W = this._player.w;
-        const H = this._player.h;
-
-        // Keep the clone at native source size always; scaling is done via
-        // set_scale() (transform-based) rather than set_size()
-
-        // since set_size()-based scaling triggers a GNOME 48 repaint bug where
-        // the clone's box only partially updates when scaled up from a smaller
-        // source.set_scale() does not hit this bug.
-        cloneActor.set_size(W, H);
-
-        switch (this._scalingMode) {
-            case ScalingMode.STRETCH: {
-                // Fill the box exactly, ignore aspect ratio
-                const scaleX = targetW / W;
-                const scaleY = targetH / H;
-
-                cloneActor.set_scale(scaleX, scaleY);
-                cloneActor.set_position(0, 0);
-                break;
-            }
-
-            case ScalingMode.FIT: {
-                // Preserve aspect ratio, letterboxed to fit entirely within the box
-                const scale = Math.min(targetW / W, targetH / H);
-                const w = W * scale;
-                const h = H * scale;
-
-                cloneActor.set_scale(scale, scale);
-                cloneActor.set_position(
-                    (targetW - w) / 2,
-                    (targetH - h) / 2
-                );
-                break;
-            }
-            default: {
-                // Preserve aspect ratio, scale up to fully cover the box, crop overflow
-                const scale = Math.max(targetW / W, targetH / H);
-                const w = W * scale;
-                const h = H * scale;
-
-                cloneActor.set_scale(scale, scale);
-                cloneActor.set_position(
-                    (targetW - w) / 2,
-                    (targetH - h) / 2
-                );
-                break;
-            }
-        }
-    }
-
     _startAnimation() {
-        this._wrapperActors.forEach(actor => actor.ease({
+        Object.values(this._wrapperActors).forEach(actor => actor.ease({
             opacity: 255,
             duration: this._fadeInDuration,
             mode: Clutter.AnimationMode.EASE_IN_QUAD,
@@ -446,13 +671,11 @@ export default class LockscreenExtension extends Extension {
         }, this);
     }
 
-    disable() {
-        /* 
-         * User unlocked the screen. 
+    _disableLockMode() {
+        /*
+         * User unlocked the screen.
          * Stopping the videoplayblack and cleaning everything up
         */
-        destroySleeps();
-
         if (this._injectRetryId) {
             GLib.source_remove(this._injectRetryId);
             this._injectRetryId = 0;
@@ -463,12 +686,23 @@ export default class LockscreenExtension extends Extension {
         }
         this._injectAttempts = 0;
 
-        Main.screenShield._dialog._swipeTracker?.disconnectObject(this);
+        try {
+            this._restoreCleanMode(Main.screenShield._dialog);
+        } catch (_) { /* dialog may already be gone */ }
+
+        Main.screenShield._dialog?._swipeTracker?.disconnectObject(this);
         this._tapAction?.disconnectObject(this);
 
-        if (this._windowActor) {
-            this._windowActor.hide();
+        // Return all window actors to window_group before destroying
+        for (const windowActor of Object.values(this._windowActors)) {
+            const parent = windowActor.get_parent();
+            if (parent) parent.remove_child(windowActor);
+
+            windowActor.disconnectObject(this);
+            global.window_group.add_child(windowActor);
+            windowActor.hide();
         }
+        this._windowActors = {};
 
         this._player?.destroy();
         this._player = null;
@@ -485,6 +719,7 @@ export default class LockscreenExtension extends Extension {
             actor.destroy()
         })
         this._wrapperActors = {};
-        this._settings = null;
+
+        this._releaseKeepAwake();
     }
 }

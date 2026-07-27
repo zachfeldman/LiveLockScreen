@@ -4,11 +4,14 @@ import Gtk from 'gi://Gtk';
 import GObject from 'gi://GObject';
 
 import { Keys } from '../enums.js';
-import { logError } from '../utils/logging.js';
+import { getShellVersion } from "../utils/shell_version_dbus.js";
+import { error } from '../utils/logging.js';
 
 export var GeneralPage = GObject.registerClass(
 class LLSGeneralPage extends Adw.PreferencesPage {
     _init(settings) {
+        this._shellVersion = getShellVersion();
+
         super._init({
             title: 'General',
             icon_name: 'preferences-system-symbolic',
@@ -18,10 +21,25 @@ class LLSGeneralPage extends Adw.PreferencesPage {
         this._settings = settings;
         this._forceGif = settings.get_boolean(Keys.DEBUG_FORCE_GIF_SUPPORT, false);
 
-        this.add(this._buildBackendNoticeGroup());
-
         const group = new Adw.PreferencesGroup();
         group.add(this._buildPathRow());
+
+        //NOTE: Maybe delete?
+        this._warningLabel = new Gtk.Label({
+            label: '⚠️ GIF wallpapers are not supported on GNOME 47 and earlier (you can force enable it in debug section)',
+            halign: Gtk.Align.FILL,
+            wrap: true,
+            margin_top: 10,
+        });
+        this._warningLabel.add_css_class('caption');
+        this._warningLabel.add_css_class('warning');
+        group.add(this._warningLabel);
+
+        this._updateWarningVisibility();
+        this._settings.connect(`changed::${Keys.DEBUG_FORCE_GIF_SUPPORT}`, () => {
+            this._updateWarningVisibility();
+        });
+
         group.add(this._buildScalingRow());
         group.add(this._buildVolumeRow());
         group.add(this._buildLoopRow());
@@ -29,22 +47,9 @@ class LLSGeneralPage extends Adw.PreferencesPage {
         this.add(group);
     }
 
-    _buildBackendNoticeGroup() {
-        const group = new Adw.PreferencesGroup();
-
-        const row = new Adw.ActionRow({
-            title: 'GStreamer playback is being retired',
-            subtitle:
-                `Install MPV for better reliability and continued support.\n\n` +
-                `If you run into issues with MPV, please report them. ` +
-                `You can force GStreamer playback in debug settings in the meantime.\n\n` +
-                `More info in README.md.`,
-            icon_name: 'dialog-warning-symbolic',
-        });
-        row.add_css_class('warning');
-
-        group.add(row);
-        return group;
+    _updateWarningVisibility() {
+        this._forceGif = this._settings.get_boolean(Keys.DEBUG_FORCE_GIF_SUPPORT);
+        this._warningLabel.visible = this._shellVersion < 48 && !this._forceGif;
     }
 
     _buildScalingRow() {
@@ -123,23 +128,30 @@ class LLSGeneralPage extends Adw.PreferencesPage {
     _openFileDialog(row) {
         const filters = new Gio.ListStore({ item_type: Gtk.FileFilter });
 
-        const allFilter = new Gtk.FileFilter();
-        allFilter.set_name('Video and GIF files');
-        allFilter.add_mime_type('video/*');
-        allFilter.add_mime_type('image/gif');
+        if (this._shellVersion < 48 && !this._forceGif) {
+            const allFilter = new Gtk.FileFilter();
+            allFilter.set_name('Video files');
+            allFilter.add_mime_type('video/*');
+            filters.append(allFilter);
+        } else {
+            const allFilter = new Gtk.FileFilter();
+            allFilter.set_name('Video and GIF files');
+            allFilter.add_mime_type('video/*');
+            allFilter.add_mime_type('image/gif');
 
-        // Separate filters so the user can narrow down if needed.
-        const videoFilter = new Gtk.FileFilter();
-        videoFilter.set_name('Video files');
-        videoFilter.add_mime_type('video/*');
+            // Separate filters so the user can narrow down if needed.
+            const videoFilter = new Gtk.FileFilter();
+            videoFilter.set_name('Video files');
+            videoFilter.add_mime_type('video/*');
 
-        const gifFilter = new Gtk.FileFilter();
-        gifFilter.set_name('GIF images');
-        gifFilter.add_mime_type('image/gif');
+            const gifFilter = new Gtk.FileFilter();
+            gifFilter.set_name('GIF images');
+            gifFilter.add_mime_type('image/gif');
 
-        filters.append(allFilter);
-        filters.append(videoFilter);
-        filters.append(gifFilter);
+            filters.append(allFilter);
+            filters.append(videoFilter);
+            filters.append(gifFilter);
+        }
 
         const dialog = new Gtk.FileDialog({ title: 'Select Video or GIF File' });
         dialog.set_filters(filters);
@@ -164,7 +176,7 @@ class LLSGeneralPage extends Adw.PreferencesPage {
                     this._settings.set_string(Keys.VIDEO_PATH, '');
                 }
             } catch (e) {
-                logError(`Error selecting file: ${e}`);
+                error(`Error selecting file: ${e}`);
             }
         });
     }

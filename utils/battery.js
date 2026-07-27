@@ -1,10 +1,8 @@
 import Gio from 'gi://Gio';
 
-Gio._promisify(Gio.DBusProxy, 'new_for_bus', 'new_for_bus_finish');
-
-export async function isOnBattery() {
+export function isOnBattery() {
     try {
-        const upower = await Gio.DBusProxy.new_for_bus(
+        const upower = Gio.DBusProxy.new_for_bus_sync(
             Gio.BusType.SYSTEM,
             Gio.DBusProxyFlags.NONE,
             null,
