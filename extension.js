@@ -223,11 +223,14 @@ export default class GnomePrismScreensaverExtension extends Extension {
     }
 
     // Requests GNOME's own real, secure lock. This never creates a fake lock
-    // screen or bypasses authentication — it is the same call GNOME itself
-    // uses for Super+L. Once locked, this extension's unlock-dialog mode
-    // (_enableLockMode) takes over to show the video.
+    // screen or bypasses authentication. animate=false matches every lock
+    // path GNOME's own code actually uses -- both the idle-timeout lock and
+    // Super+L/D-Bus-triggered locks call lock(false) internally; nothing in
+    // gnome-shell itself ever passes true, so there was no tested code path
+    // this matched by using it. Once locked, this extension's unlock-dialog
+    // mode (_enableLockMode) takes over to show the video.
     activateScreensaver() {
-        Main.screenShield.lock(true);
+        Main.screenShield.lock(false);
     }
 
     // ---------------------------------------------------------------------
