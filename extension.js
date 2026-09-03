@@ -498,13 +498,28 @@ export default class GnomePrismScreensaverExtension extends Extension {
             }
         );
 
+        // GNOME connects the swipe tracker's 'end' signal directly to
+        // dialog._swipeEnd (this._swipeTracker.connect('end',
+        // this._swipeEnd.bind(this)) in unlockDialog.js) when the dialog is
+        // constructed, well before this extension ever sees it -- that
+        // handler already does the real page-transition work (updates
+        // dialog._activePage, eases the swipe adjustment), so we only need
+        // to observe the outcome, not replace it.
+        //
+        // A previous version of this tried to remove that handler via
+        // GObject.signal_lookup('end', gtype) + disconnect() -- but
+        // signal_lookup() returns the signal's *type* id, not a per-instance
+        // *handler* id, so disconnect() was silently failing (logging a
+        // GLib critical on every single lock) and never actually removing
+        // anything. On top of that, this code was then manually re-calling
+        // dialog._swipeEnd(...args) itself, so GNOME's own page transition
+        // ran a second time on every swipe. Simply adding our own listener
+        // alongside the untouched original -- instead of fighting it --
+        // fixes both: dialog._activePage is already up to date by the time
+        // ours runs, since GNOME's handler was connected first and signal
+        // handlers fire in connection order.
         if (dialog._swipeTracker) {
-            const gtype = dialog._swipeTracker.constructor.$gtype;
-            const swipeSignalId = GObject.signal_lookup('end', gtype);
-            dialog._swipeTracker.disconnect(swipeSignalId);
-
-            dialog._swipeTracker.connectObject('end', (...args) => {
-                dialog._swipeEnd(...args);
+            dialog._swipeTracker.connectObject('end', () => {
                 if (dialog._activePage == dialog._clock)
                     this._onPromptHide();
                 else
