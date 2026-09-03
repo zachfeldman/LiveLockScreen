@@ -246,8 +246,13 @@ export class InProcessVideoRenderer {
         this._startPolling();
     }
 
+    // A paused pipeline doesn't produce new samples, so there's nothing
+    // for the poll loop to find until play() resumes it -- no need to
+    // keep ticking at ~120Hz for the whole time the video is paused
+    // (e.g. the entire password-prompt-pause window).
     pause() {
         this._pipeline?.set_state(Gst.State.PAUSED);
+        this._stopPolling();
     }
 
     destroy() {
