@@ -250,7 +250,12 @@ export default class GnomePrismScreensaverExtension extends Extension {
     // configured file, or -- if directory rotation is enabled -- the next
     // file from the configured directory (sequential or random order),
     // persisting the chosen index in settings so sequential order keeps
-    // advancing across locks and sessions.
+    // advancing across locks and sessions. Deliberately GSettings rather
+    // than a plain instance field: writes only happen once per real lock
+    // event (at most every few minutes), not a hot path, and the payoff --
+    // rotation order surviving a logout/reboot instead of restarting from
+    // the top -- is worth the otherwise-unusual choice of GSettings for
+    // what is, structurally, extension runtime state.
     _pickVideoPath() {
         const rotationEnabled = this._settings.get_boolean(Keys.VIDEO_ROTATION_ENABLED);
         const directoryPath = this._settings.get_string(Keys.VIDEO_DIRECTORY_PATH);
