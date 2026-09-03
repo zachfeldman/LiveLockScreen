@@ -113,6 +113,8 @@ export default class GnomePrismScreensaverExtension extends Extension {
         this._keybindingSettingsIds = null;
         this._displayConfigProxy = null;
         this._displayConfigProxyPending = false;
+        this._sessionManagerProxy = null;
+        this._sessionManagerProxyPending = false;
 
         this._lockModeActive = false;
         this._sessionModeChangedId = null;
@@ -149,6 +151,7 @@ export default class GnomePrismScreensaverExtension extends Extension {
         this._updateQuickSettingsIndicator();
         this._updateKeybinding();
         this._guardDisplayPower();
+        this._initSessionManagerProxy();
 
         this._keybindingSettingsIds = [
             this._settings.connect(`changed::${Keys.SHOW_START_ACTION}`, () => this._updateQuickSettingsIndicator()),
@@ -625,60 +628,89 @@ export default class GnomePrismScreensaverExtension extends Extension {
     // ---------------------------------------------------------------------
     // Keep display awake while the screensaver video is visible, via the
     // standard GNOME Session Manager idle inhibitor (no root, no daemons).
+    //
+    // A single proxy is created once, asynchronously, for the whole
+    // enable()/disable() lifetime (mirroring _guardDisplayPower) instead of
+    // each of Inhibit/Uninhibit building and blocking on its own
+    // new_for_bus_sync() proxy -- that was the exact same class of
+    // main-loop-freezing bug already found and fixed for the display-power
+    // guard, just never applied here too.
     // ---------------------------------------------------------------------
+
+    _initSessionManagerProxy() {
+        if (this._sessionManagerProxy || this._sessionManagerProxyPending)
+            return;
+
+        this._sessionManagerProxyPending = true;
+        Gio.DBusProxy.new_for_bus(
+            Gio.BusType.SESSION,
+            Gio.DBusProxyFlags.NONE,
+            null,
+            'org.gnome.SessionManager',
+            '/org/gnome/SessionManager',
+            'org.gnome.SessionManager',
+            null,
+            (source, result) => {
+                this._sessionManagerProxyPending = false;
+                try {
+                    this._sessionManagerProxy = Gio.DBusProxy.new_for_bus_finish(result);
+                } catch (e) {
+                    warn(`Failed to connect to SessionManager for keep-awake: ${e}`);
+                }
+            }
+        );
+    }
 
     _requestKeepAwake() {
         if (!this._keepAwake || this._inhibitCookie !== null)
             return;
 
-        try {
-            const proxy = Gio.DBusProxy.new_for_bus_sync(
-                Gio.BusType.SESSION,
-                Gio.DBusProxyFlags.NONE,
-                null,
-                'org.gnome.SessionManager',
-                '/org/gnome/SessionManager',
-                'org.gnome.SessionManager',
-                null
-            );
-            const result = proxy.call_sync(
-                'Inhibit',
-                new GLib.Variant('(susu)', [
-                    'gnome-prism-screensaver', 0, 'Screensaver video is visible', INHIBIT_IDLE_FLAG,
-                ]),
-                Gio.DBusCallFlags.NONE, -1, null
-            );
-            this._inhibitCookie = result.deep_unpack()[0];
-        } catch (e) {
-            warn(`Failed to inhibit idle for keep-awake: ${e}`);
-            this._inhibitCookie = null;
+        if (!this._sessionManagerProxy) {
+            warn('SessionManager proxy not ready yet; skipping keep-awake inhibit for this lock');
+            return;
         }
+
+        this._sessionManagerProxy.call(
+            'Inhibit',
+            new GLib.Variant('(susu)', [
+                'gnome-prism-screensaver', 0, 'Screensaver video is visible', INHIBIT_IDLE_FLAG,
+            ]),
+            Gio.DBusCallFlags.NONE, -1, null,
+            (proxy, result) => {
+                try {
+                    this._inhibitCookie = proxy.call_finish(result).deep_unpack()[0];
+                } catch (e) {
+                    warn(`Failed to inhibit idle for keep-awake: ${e}`);
+                    this._inhibitCookie = null;
+                }
+            }
+        );
     }
 
     _releaseKeepAwake() {
         if (this._inhibitCookie === null)
             return;
 
-        try {
-            const proxy = Gio.DBusProxy.new_for_bus_sync(
-                Gio.BusType.SESSION,
-                Gio.DBusProxyFlags.NONE,
-                null,
-                'org.gnome.SessionManager',
-                '/org/gnome/SessionManager',
-                'org.gnome.SessionManager',
-                null
-            );
-            proxy.call_sync(
-                'Uninhibit',
-                new GLib.Variant('(u)', [this._inhibitCookie]),
-                Gio.DBusCallFlags.NONE, -1, null
-            );
-        } catch (e) {
-            warn(`Failed to release keep-awake inhibitor: ${e}`);
-        } finally {
-            this._inhibitCookie = null;
+        const cookie = this._inhibitCookie;
+        this._inhibitCookie = null;
+
+        if (!this._sessionManagerProxy) {
+            warn('SessionManager proxy unavailable; could not release keep-awake inhibitor');
+            return;
         }
+
+        this._sessionManagerProxy.call(
+            'Uninhibit',
+            new GLib.Variant('(u)', [cookie]),
+            Gio.DBusCallFlags.NONE, -1, null,
+            (proxy, result) => {
+                try {
+                    proxy.call_finish(result);
+                } catch (e) {
+                    warn(`Failed to release keep-awake inhibitor: ${e}`);
+                }
+            }
+        );
     }
 
     // Diagnostic evidence (a heartbeat showing frames still arriving and
