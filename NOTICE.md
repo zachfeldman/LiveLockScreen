@@ -3,11 +3,15 @@
 `gnome-prism-screensaver` is a fork of
 [Live Lock Screen](https://github.com/nick-redwill/LiveLockScreen) by
 nick-redwill, licensed under the **GNU Affero General Public License v3.0**
-(see `LICENSE.txt` in this directory). This directory remains AGPL-3.0
-licensed, independent of the MIT license used elsewhere in the GNOME Prism
-repository.
+(see `LICENSE.txt`).
 
 Upstream project: https://github.com/nick-redwill/LiveLockScreen
+
+This repository was originally developed inside
+[GNOME Prism](https://github.com/zachfeldman/gnome-prism) (an MIT-licensed
+project) and later split out into its own repository, since AGPL-3.0 and MIT
+code sharing one repository made the license boundary easy to miss. This
+repo, and everything in it, is AGPL-3.0.
 
 ## What changed vs. upstream
 
